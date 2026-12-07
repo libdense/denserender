@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+engines/metal/denserender_metal
+engines/wgpu/target/
+tools/energy
+out/
+*.mp4
+*.mov
+*.png
+*.bin.tmp

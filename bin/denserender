@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""denserender — Universal Softspace GPU Render Engine CLI.
+
+Runs bijective lattice state verification, analytic 4K frame rendering, full film
+rendering, and procedural Softspace scene compilation across Apple Silicon Metal
+and cross-platform Rust/wgpu (Vulkan, Metal, DirectX 12).
+"""
+from __future__ import annotations
+
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+METAL_BIN = ROOT / "engines" / "metal" / "denserender_metal"
+WGPU_BIN = ROOT / "engines" / "wgpu" / "target" / "release" / ("denserender_wgpu.exe" if os.name == "nt" else "denserender_wgpu")
+DEFAULT_SCENE = ROOT / "scenes" / "aquarius-loop"
+SCENE_BUILDER = ROOT / "src" / "scene_builder.py"
+
+
+def resolve_engine(preferred: str) -> Path:
+    if preferred == "metal":
+        if not METAL_BIN.is_file():
+            raise SystemExit("Metal backend binary missing. Run `make metal` or `./install.sh`.")
+        return METAL_BIN
+    if preferred == "wgpu":
+        if not WGPU_BIN.is_file():
+            raise SystemExit("wgpu backend binary missing. Run `make wgpu` or `./install.sh`.")
+        return WGPU_BIN
+    # Auto-select native Metal on macOS if compiled, otherwise cross-platform wgpu
+    if platform.system() == "Darwin" and METAL_BIN.is_file():
+        return METAL_BIN
+    if WGPU_BIN.is_file():
+        return WGPU_BIN
+    if METAL_BIN.is_file():
+        return METAL_BIN
+    raise SystemExit("No compiled denserender GPU backend found. Run `./install.sh` (or `make all`).")
+
+
+def usage() -> None:
+    print(
+        """denserender — native softspace GPU render engine
+
+usage:
+  denserender [--backend auto|metal|wgpu] <command> [options]
+
+commands:
+  gates     Verify reversible Z_M x Z_M state bijection, direct composition, 900-step closure, and 1,800-step uncompute
+  frames    Render deterministic PNG/BGRA frames with SHA-256 frame digests
+  film      Render and encode full HEVC/H.264 film with hardware encoder and receipt
+  points    Materialize and dump exact GPU trail point buffers
+  lens      Evaluate per-frame analytic depth-of-field lens partitions
+  scene     Compile or inspect custom Softspace scene packs (`scene presets|build|inspect`)
+  version   Print installed denserender backends and default scene pack path
+
+examples:
+  denserender gates
+  denserender frames --frames 0,900,1140 --size 3840x2160 --out out/frames
+  denserender film --cut landscape --frames 0-1799 --movie out/film.mp4 --bitrate 40
+  denserender scene build --preset torus-lattice --particles 48000 --out out/my-scene
+  denserender frames --state out/my-scene --frames 0,30,60 --size 1920x1080 --out out/my-frames
+"""
+    )
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+        return 0
+
+    backend = "auto"
+    if argv[0] == "--backend":
+        if len(argv) < 3:
+            usage()
+            return 2
+        backend = argv[1].lower()
+        argv = argv[2:]
+
+    cmd = argv[0]
+    rest = argv[1:]
+
+    if cmd == "version":
+        print(
+            f"denserender 0.1.0 | platform={platform.system()}/{platform.machine()} | "
+            f"metal={'ready' if METAL_BIN.is_file() else 'unbuilt'} | "
+            f"wgpu={'ready' if WGPU_BIN.is_file() else 'unbuilt'} | "
+            f"default_scene={DEFAULT_SCENE}"
+        )
+        return 0
+
+    if cmd == "scene":
+        return subprocess.call([sys.executable, str(SCENE_BUILDER), *rest])
+
+    if cmd in ("gates", "frames", "film", "points", "lens"):
+        eng = resolve_engine(backend)
+        if "--state" not in rest:
+            rest = ["--state", str(DEFAULT_SCENE), *rest]
+        return subprocess.call([str(eng), cmd, *rest])
+
+    print(f"denserender: unknown command '{cmd}'", file=sys.stderr)
+    usage()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,173 @@
+{
+  "schema": "colony.denserender.e2e-receipt.v1",
+  "timestamp_utc": "2026-12-07T02:28:39Z",
+  "provenance_tag": "measured",
+  "all_gates_passed": true,
+  "state_parity_metal_equals_wgpu": true,
+  "metal_gates": {
+    "gate": "interior maps on the integer state",
+    "device": "Apple M1",
+    "lattice_modulus": 1474560000,
+    "particles_with_phase_state": 131301,
+    "state_words": 267882,
+    "state_sha256_frame_0": "a5974112f719ac1d210c37f4404a4fdf5f55df1e386989920eca4111eb014c74",
+    "state_sha256_frame_450": "08045213e51bbf21aed66f4eb7baed51b5e11a31e2bc8f6ca3bd18379086144f",
+    "state_sha256_frame_900": "a5974112f719ac1d210c37f4404a4fdf5f55df1e386989920eca4111eb014c74",
+    "composition_mismatches_at_frames_1_37_450_899_900": 0,
+    "closure_mismatches_after_900_frames": 0,
+    "loop_mismatches_after_1800_frames": 0,
+    "uncompute_residual_after_1800_reverse_steps": 0,
+    "forward_steps": 1800,
+    "forward_gpu_ms": 121.798,
+    "reverse_steps": 1800,
+    "reverse_gpu_ms": 79.291,
+    "erased_bits_in_interior": 0
+  },
+  "wgpu_gates": {
+    "gate": "interior maps on the integer state",
+    "device": "Apple M1",
+    "backend": "Metal",
+    "lattice_modulus": 1474560000,
+    "particles_with_phase_state": 131301,
+    "state_words": 267882,
+    "state_sha256_frame_0": "a5974112f719ac1d210c37f4404a4fdf5f55df1e386989920eca4111eb014c74",
+    "state_sha256_frame_450": "08045213e51bbf21aed66f4eb7baed51b5e11a31e2bc8f6ca3bd18379086144f",
+    "state_sha256_frame_900": "a5974112f719ac1d210c37f4404a4fdf5f55df1e386989920eca4111eb014c74",
+    "composition_mismatches_at_frames_1_37_450_899_900": 0,
+    "closure_mismatches_after_900_frames": 0,
+    "loop_mismatches_after_1800_frames": 0,
+    "uncompute_residual_after_1800_reverse_steps": 0,
+    "forward_steps": 1800,
+    "forward_wall_ms": 184.212,
+    "reverse_steps": 1800,
+    "reverse_wall_ms": 292.677,
+    "erased_bits_in_interior": 0
+  },
+  "custom_procedural_scene_1080p": {
+    "device": "Apple M1",
+    "metal_compile_s": 0.003,
+    "size": [
+      1920,
+      1080
+    ],
+    "cut": "landscape",
+    "trails": 6000,
+    "points": 66000,
+    "stage": 1,
+    "frames": [
+      {
+        "frame": 0,
+        "gpu_ms_median": 15.846,
+        "gpu_ms_min": 15.846,
+        "wall_ms_median": 29.145,
+        "runs": 1,
+        "pixels_sha256": "6266b5899ccac8f852d21519ae5a4035c2c0c81e6fb1453caa3dc0dd74c479c1",
+        "before_lens": {
+          "trails": 0,
+          "vessel_mask": 0,
+          "glass_objects": 0,
+          "layer_scale": 0
+        }
+      },
+      {
+        "frame": 30,
+        "gpu_ms_median": 34.898,
+        "gpu_ms_min": 34.898,
+        "wall_ms_median": 38.256,
+        "runs": 1,
+        "pixels_sha256": "e9eb419bc268bd7468e553aaeedfd0437fb3d6847f315951e4556d3207c6b69b",
+        "before_lens": {
+          "trails": 0,
+          "vessel_mask": 0,
+          "glass_objects": 0,
+          "layer_scale": 0
+        }
+      }
+    ]
+  },
+  "reference_scene_4k_metal": {
+    "device": "Apple M1",
+    "metal_compile_s": 0.002,
+    "size": [
+      3840,
+      2160
+    ],
+    "cut": "landscape",
+    "trails": 133941,
+    "points": 1473351,
+    "stage": 1,
+    "frames": [
+      {
+        "frame": 0,
+        "gpu_ms_median": 70.394,
+        "gpu_ms_min": 70.394,
+        "wall_ms_median": 75.575,
+        "runs": 1,
+        "pixels_sha256": "241a36d4c18a10aa66fd50312d0191063c3b4718f68cfba68969aed66cc427ef",
+        "before_lens": {
+          "trails": 0,
+          "vessel_mask": 124,
+          "glass_objects": 10,
+          "layer_scale": 2
+        }
+      },
+      {
+        "frame": 900,
+        "gpu_ms_median": 131.72,
+        "gpu_ms_min": 131.72,
+        "wall_ms_median": 142.173,
+        "runs": 1,
+        "pixels_sha256": "bb702513607e7da6fcbcecba453c5f70e0d777b0c0b0217c750bf3c3935b2d21",
+        "before_lens": {
+          "trails": 0,
+          "vessel_mask": 0,
+          "glass_objects": 0,
+          "layer_scale": 0
+        }
+      }
+    ]
+  },
+  "reference_scene_4k_wgpu": {
+    "device": "Apple M1",
+    "backend": "Metal",
+    "compile_s": 0.045,
+    "size": [
+      3840,
+      2160
+    ],
+    "cut": "landscape",
+    "trails": 133941,
+    "points": 1473351,
+    "stage": 1,
+    "frames": [
+      {
+        "frame": 0,
+        "gpu_ms_median": 374.464,
+        "gpu_ms_min": 374.464,
+        "wall_ms_median": 452.856,
+        "runs": 1,
+        "pixels_sha256": "99bd7b38c79f607dfe4f04734841b6a05ad7fc3bb0144a0e9f119e55986a6f5a",
+        "before_lens": {
+          "trails": 0,
+          "vessel_mask": 124,
+          "glass_objects": 10,
+          "layer_scale": 2
+        }
+      },
+      {
+        "frame": 900,
+        "gpu_ms_median": 51.163,
+        "gpu_ms_min": 51.163,
+        "wall_ms_median": 97.758,
+        "runs": 1,
+        "pixels_sha256": "d2c7b9366d7a5b57ecd5eda77fd0ff1bf066222ef41e8122e37d5c2ae3611a56",
+        "before_lens": {
+          "trails": 0,
+          "vessel_mask": 0,
+          "glass_objects": 0,
+          "layer_scale": 0
+        }
+      }
+    ]
+  }
+}
