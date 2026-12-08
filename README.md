@@ -90,7 +90,7 @@ scene_dir/
 
 ## Connected Softspace Stack
 
-- **softspace** (Softspace & Softerspace, IETF `draft-lmtlssss-softspace-01` Submission `173836`, archival `-00` Zenodo DOI `10.5281/zenodo.24782017`): `https://github.com/colony-technology/softspace`
+- **softspace** (Softspace & Softerspace, IETF `draft-lmtlssss-softspace-02` Submission `173840`, archival `-00` Zenodo DOI `10.5281/zenodo.24782017`): `https://github.com/colony-technology/softspace`
 - **denserender** (native softspace 4K GPU render engine — Apple Metal + Rust `wgpu` Vulkan/Metal/DX12): `https://github.com/colony-technology/denserender`
 - **particleaccelerator** (reversible GPU Pass H cavity engines and `SSTen-MCT21` accelerators): `https://github.com/colony-technology/particleaccelerator`
 - **jolt** (native softspace open-weight runtime, Pass H resident memory, and water-particle GUI): `https://github.com/colony-technology/jolt`
