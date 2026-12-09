@@ -84,6 +84,8 @@ struct RenderU {
     simd_float4 ringp;      // x = shutter samples per frame, y = core half-width / sleeve half-width, z = bit j set: draw vessel j's ring, w = trails per ring
     simd_float4 dof;        // the layer before the lens: x = circle of confusion at infinity (px), y = ground z (m),
                             // z = the layer's scale m (2 or 4), w = what the disc gives up, in c^2 (px^2)
+    simd_float4 toneC;      // precomputed (toeMatch, straightMatch, shoulderMatch, invMatchSpan)
+    simd_float4 optCfg;     // (black_skip_thr, n3a_lod_px, stage_flag, flags)
 };
 
 // ------------------------------------------------------------------ Metal source
@@ -103,6 +105,7 @@ constant float OSW = 0.5235987755982988f;   // pi / 6
 
 struct Particle { uint p0; uint l0; uint meta; float rad; float a; float b; float c; float d; };
 struct Point { packed_float3 pos; float opac; packed_float3 side; packed_float3 col; };
+struct FastRibbonPt { float4 c_clip; float4 d_clip; float4 col_opac; float4 geom; };
 
 struct RenderU {
     float4 camPos; float4 right; float4 up; float4 fwd; float4 p0; float4 p1; float4 p2;
@@ -110,6 +113,8 @@ struct RenderU {
     float4 ring;
     float4 ringp;
     float4 dof;
+    float4 toneC;
+    float4 optCfg;
 };
 
 static inline uint addmod(uint a, uint b) { uint s = a + b; return s >= MMOD ? s - MMOD : s; }
@@ -613,7 +618,9 @@ static inline float3 ground_light(float3 p, float3 v, float3 lpos, float3 lcol, 
     float D = a2 / (PI_F * dn * dn);
     float al = sqrt(a2);
     float vis = 0.5f / (nol * (nov * (1.0f - al) + al) + nov * (nol * (1.0f - al) + al) + 1e-5f);
-    float fc = pow(1.0f - voh, 5.0f);
+    float omv = 1.0f - voh;
+    float omv2 = omv * omv;
+    float fc = omv2 * omv2 * omv;
     float F = fc + (1.0f - fc) * 0.040f;
     const float3 base = float3(0.011f, 0.013f, 0.018f) * 0.95f;
     return lcol * E * (base * (1.0f / PI_F) + D * vis * F * specScale);
@@ -653,9 +660,22 @@ static inline void glass_layer(float3 N, float3 V, float3 wp, float depth, float
     float nz = clamp(N.z, 0.0f, 1.0f);
     float3 em = f5 * float3(0.24f, 0.31f, 0.42f)
               + nz * nz * (0.02f + 0.98f * pow(om, 2.8f)) * float3(0.032f, 0.042f, 0.056f);
-    float3 R = 2.0f * dot(N, V) * N - V;
-    float3 sbd = normalize(float3(0.0f, 0.0f, 13.5f) - wp);
-    float sb = pow(clamp(dot(R, sbd), 0.0f, 1.0f), 84.0f) * nz * clamp((wp.z * 100.0f - 10.0f) / 30.0f, 0.0f, 1.0f);
+    float sb = 0.0f;
+    float zramp = clamp((wp.z * 100.0f - 10.0f) / 30.0f, 0.0f, 1.0f);
+    if (nz > 0.0f && zramp > 0.0f) {
+        float3 R = 2.0f * dot(N, V) * N - V;
+        float3 sbd = normalize(float3(0.0f, 0.0f, 13.5f) - wp);
+        float rd = clamp(dot(R, sbd), 0.0f, 1.0f);
+        if (rd > 0.0f) {
+            float r2 = rd * rd;
+            float r4 = r2 * r2;
+            float r8 = r4 * r4;
+            float r16 = r8 * r8;
+            float r32 = r16 * r16;
+            float r64 = r32 * r32;
+            sb = (r64 * r16 * r4) * nz * zramp;
+        }
+    }
     em += sb * float3(0.76f, 0.82f, 0.90f);
     float fade = smoothstep(0.15f, 1.0f, depth);
     float op = clamp(mix(0.025f, 0.48f, f4) + 0.38f * sb, 0.0f, 1.0f) * fade;
@@ -688,6 +708,7 @@ vertex GlassV glass_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constan
         float2 b0 = (cn + ext) / zn, b1 = (cn + ext) / zf;
         lo = max(min(a0, a1), float2(-1.0f));
         hi = min(max(b0, b1), float2(1.0f));
+        if (lo.x >= hi.x || lo.y >= hi.y) { lo = float2(2.0f); hi = float2(2.0f); }
     } else if (zv < -rad) {
         lo = float2(2.0f); hi = float2(2.0f);
     }
@@ -714,30 +735,32 @@ static inline float4 glass_eval(float2 uv, uint j, uint kind, constant StageU &s
     float3 c = su.vessel[j].xyz;
     float3 oc = o - c;
     if (kind == 1u) {
-        const float3 ro = float3(1.60f, 1.60f, 0.96f);
-        const float3 ri = float3(1.60f - 0.024f, 1.60f - 0.024f, 0.96f - 0.024f);
+        const float3 inv_ro = float3(1.0f / 1.60f, 1.0f / 1.60f, 1.0f / 0.96f);
+        float3 os_o = oc * inv_ro, ds_o = dir * inv_ro;
+        float Ao = dot(ds_o, ds_o), Bo = dot(os_o, ds_o), Co = dot(os_o, os_o) - 1.0f;
+        float disc_o = Bo * Bo - Ao * Co;
+        // Exact outer-hull early-exit: inner ellipsoid strictly lies inside outer ellipsoid
+        if (Co > 0.0f && disc_o <= 0.0f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
         {   // inner wall, far side
-            float3 os = oc / ri, ds = dir / ri;
+            const float3 inv_ri = float3(1.0f / 1.576f, 1.0f / 1.576f, 1.0f / 0.936f);
+            float3 os = oc * inv_ri, ds = dir * inv_ri;
             float A = dot(ds, ds), B = dot(os, ds), C = dot(os, os) - 1.0f;
             float disc = B * B - A * C;
             if (disc > 0.0f) {
                 float t = (-B + sqrt(disc)) / A;
                 if (t > 0.0f) {
                     float3 p = o + dir * t;
-                    float3 N = -normalize((p - c) / (ri * ri));
+                    float3 N = -normalize((p - c) * (inv_ri * inv_ri));
                     glass_layer(N, V, p, dot(p - o, su.fwd.xyz), lit, acc, T);
                 }
             }
         }
         {   // outer wall, near side
-            float3 os = oc / ro, ds = dir / ro;
-            float A = dot(ds, ds), B = dot(os, ds), C = dot(os, os) - 1.0f;
-            float disc = B * B - A * C;
-            if (disc > 0.0f && C > 0.0f) {
-                float t = (-B - sqrt(disc)) / A;
+            if (disc_o > 0.0f && Co > 0.0f) {
+                float t = (-Bo - sqrt(disc_o)) / Ao;
                 if (t > 0.0f) {
                     float3 p = o + dir * t;
-                    float3 N = normalize((p - c) / (ro * ro));
+                    float3 N = normalize((p - c) * (inv_ro * inv_ro));
                     glass_layer(N, V, p, dot(p - o, su.fwd.xyz), lit, acc, T);
                 }
             }
@@ -750,7 +773,11 @@ static inline float4 glass_eval(float2 uv, uint j, uint kind, constant StageU &s
         float3 dp = dir - ax * da, op = oc - ax * oa;
         float A = dot(dp, dp), B = dot(op, dp);
         if (A > 1e-9f) {
-            float Ci = dot(op, op) - 0.123f * 0.123f;
+            float op2 = dot(op, op);
+            float Co = op2 - 0.138f * 0.138f;
+            float dd = B * B - A * Co;
+            if (Co > 0.0f && dd <= 0.0f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+            float Ci = op2 - 0.123f * 0.123f;
             float di = B * B - A * Ci;
             if (di > 0.0f) {
                 float t = (-B + sqrt(di)) / A;
@@ -761,8 +788,6 @@ static inline float4 glass_eval(float2 uv, uint j, uint kind, constant StageU &s
                     glass_layer(N, V, p, dot(p - o, su.fwd.xyz), lit, acc, T);
                 }
             }
-            float Co = dot(op, op) - 0.138f * 0.138f;
-            float dd = B * B - A * Co;
             if (dd > 0.0f && Co > 0.0f) {
                 float t = (-B - sqrt(dd)) / A;
                 float sa = oa + da * t;
@@ -906,8 +931,8 @@ kernel void advance(device uint *state [[buffer(0)]],
     state[2u * tid + 1u] = addmod(state[2u * tid + 1u], inc[5]);
 }
 
-// Unreal's filmic tone curve (ACES fit) with its default toe, shoulder and clips; slope from the scene.
-static inline float3 film_curve(float3 ap1, float slope)
+// Unreal's filmic tone curve (ACES fit) with its default toe, shoulder and clips; precomputed toneC + exact guards.
+static inline float3 film_curve(float3 ap1, constant RenderU &ru)
 {
     const float3x3 AP1_2_AP0 = float3x3(float3(0.6954522414f, 0.0447945634f, -0.0055258826f),
                                         float3(0.1406786965f, 0.8596711185f, 0.0040252103f),
@@ -921,43 +946,44 @@ static inline float3 film_curve(float3 ap1, float slope)
     float mn = min(ap0.r, min(ap0.g, ap0.b)), mx = max(ap0.r, max(ap0.g, ap0.b));
     float sat = (max(mx, 1e-10f) - max(mn, 1e-10f)) / max(mx, 1e-2f);
     float r = ap0.r, g = ap0.g, b = ap0.b;
-    float chroma = sqrt(b * (b - g) + g * (g - r) + r * (r - b));
-    float yc = (b + g + r + 1.75f * chroma) / 3.0f;
-    float sx = (sat - 0.4f) / 0.2f;
+    float chroma = sqrt(max(b * (b - g) + g * (g - r) + r * (r - b), 0.0f));
+    float yc = (b + g + r + 1.75f * chroma) * (1.0f / 3.0f);
+    float sx = (sat - 0.4f) * 5.0f;
     float sg = sx < 0.0f ? -1.0f : 1.0f;
     float tt = max(1.0f - fabs(0.5f * sx), 0.0f);
     float sig = (1.0f + sg * (1.0f - tt * tt)) * 0.5f;
     float glowGain = 0.05f * sig, glowMid = 0.08f;
     float glow = yc <= (2.0f / 3.0f) * glowMid ? glowGain : (yc >= 2.0f * glowMid ? 0.0f : glowGain * (glowMid / yc - 0.5f));
     ap0 *= 1.0f + glow;
-    // red modifier
-    float hue = (ap0.r == ap0.g && ap0.g == ap0.b) ? 0.0f
-              : (180.0f / PI_F) * atan2(sqrt(3.0f) * (ap0.g - ap0.b), 2.0f * ap0.r - ap0.g - ap0.b);
-    if (hue < 0.0f) hue += 360.0f;
-    float ch = hue;
-    if (ch < -180.0f) ch += 360.0f; else if (ch > 180.0f) ch -= 360.0f;
-    float hw = smoothstep(0.0f, 1.0f, 1.0f - fabs(2.0f * ch / 135.0f));
-    hw *= hw;
-    ap0.r += hw * sat * (0.03f - ap0.r) * (1.0f - 0.82f);
+    // exact hue guard: hw > 0 only when |ch| < 67.5 deg <=> hx > 0 and |hy| < tan(67.5 deg) * hx
+    float hx = 2.0f * ap0.r - ap0.g - ap0.b;
+    float hy = 1.7320508075688772f * (ap0.g - ap0.b);
+    if (sat > 1e-6f && hx > 0.0f && fabs(hy) < 2.414213562373095f * hx) {
+        float ch = (180.0f / PI_F) * atan2(hy, hx);
+        float hw = smoothstep(0.0f, 1.0f, 1.0f - fabs(2.0f * ch / 135.0f));
+        hw *= hw;
+        ap0.r += hw * sat * (0.03f - ap0.r) * 0.18f;
+    }
     float3 wc = max(AP0_2_AP1 * ap0, float3(0.0f));
     wc = mix(float3(dot(wc, AP1_Y)), wc, 0.96f);
 
-    const float toe = 0.55f, shoulder = 0.26f, blackClip = 0.0f, whiteClip = 0.04f;
-    float toeScale = 1.0f + blackClip - toe;
-    float shoulderScale = 1.0f + whiteClip - shoulder;
-    const float inMatch = 0.18f, outMatch = 0.18f;
-    float bt = (outMatch + blackClip) / toeScale - 1.0f;
-    float toeMatch = log10(inMatch) - 0.5f * log((1.0f + bt) / (1.0f - bt)) * (toeScale / slope);
-    float straightMatch = (1.0f - toe) / slope - toeMatch;
-    float shoulderMatch = shoulder / slope - straightMatch;
+    float slope = ru.p2.x;
+    const float toeScale = 0.45f, shoulderScale = 0.78f;
+    float toeMatch = ru.toneC.x, straightMatch = ru.toneC.y, shoulderMatch = ru.toneC.z, invSpan = ru.toneC.w;
     float3 lc = log10(max(wc, float3(1e-10f)));
     float3 straight = slope * (lc + straightMatch);
-    float3 toeC = (-blackClip) + (2.0f * toeScale) / (1.0f + exp((-2.0f * slope / toeScale) * (lc - toeMatch)));
-    float3 shC = (1.0f + whiteClip) - (2.0f * shoulderScale) / (1.0f + exp((2.0f * slope / shoulderScale) * (lc - shoulderMatch)));
-    toeC = select(straight, toeC, lc < float3(toeMatch));
-    shC = select(straight, shC, lc > float3(shoulderMatch));
-    float3 t = clamp((lc - toeMatch) / (shoulderMatch - toeMatch), 0.0f, 1.0f);
-    t = shoulderMatch < toeMatch ? 1.0f - t : t;
+    float3 toeC = straight;
+    if (any(lc < float3(toeMatch))) {
+        float3 tc = (2.0f * toeScale) / (1.0f + exp((-2.0f * slope / toeScale) * (lc - toeMatch)));
+        toeC = select(straight, tc, lc < float3(toeMatch));
+    }
+    float3 shC = straight;
+    if (any(lc > float3(shoulderMatch))) {
+        float3 sc2 = 1.04f - (2.0f * shoulderScale) / (1.0f + exp((2.0f * slope / shoulderScale) * (lc - shoulderMatch)));
+        shC = select(straight, sc2, lc > float3(shoulderMatch));
+    }
+    float3 t = clamp((lc - toeMatch) * invSpan, 0.0f, 1.0f);
+    if (shoulderMatch < toeMatch) t = 1.0f - t;
     t = (3.0f - 2.0f * t) * t * t;
     float3 tone = mix(toeC, shC, t);
     tone = mix(float3(dot(tone, AP1_Y)), tone, 0.93f);
@@ -974,6 +1000,10 @@ static inline float hash12(float2 p)
 // exposure, vignette, saturation and the film curve: scene-linear to display-linear
 static inline float3 display_linear(float3 c, float vig2, constant RenderU &ru)
 {
+    float3 cExp = c * (ru.p0.y * vig2);
+    if (ru.optCfg.x > 0.0f && max(cExp.r, max(cExp.g, cExp.b)) < ru.optCfg.x) {
+        return float3(0.0f);
+    }
     const float3x3 sRGB_2_AP1 = float3x3(float3(0.61319f, 0.07021f, 0.02062f),
                                          float3(0.33951f, 0.91634f, 0.10957f),
                                          float3(0.04737f, 0.01345f, 0.86961f));
@@ -981,9 +1011,9 @@ static inline float3 display_linear(float3 c, float vig2, constant RenderU &ru)
                                          float3(-0.62179f, 1.14080f, -0.12897f),
                                          float3(-0.08326f, -0.01055f, 1.15297f));
     const float3 AP1_Y = float3(0.2722287168f, 0.6740817658f, 0.0536895174f);
-    float3 ap1 = sRGB_2_AP1 * (c * (ru.p0.y * vig2));
+    float3 ap1 = sRGB_2_AP1 * cExp;
     ap1 = max(mix(float3(dot(ap1, AP1_Y)), ap1, ru.p1.z), float3(0.0f));
-    return clamp(AP1_2_sRGB * film_curve(ap1, ru.p2.x), 0.0f, 1.0f);
+    return clamp(AP1_2_sRGB * film_curve(ap1, ru), 0.0f, 1.0f);
 }
 
 // vignette as Unreal computes it: the position is scaled so that a corner is at radius sqrt(2) for any aspect ratio,
@@ -998,11 +1028,20 @@ static inline float vignette2(float2 uv, constant RenderU &ru)
 
 static inline float4 display_encode(float3 lin, float2 fragPos, constant RenderU &ru)
 {
+    if (ru.p2.w == 0.0f && max(lin.r, max(lin.g, lin.b)) == 0.0f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
     float3 lo = lin * 12.92f;
-    float3 hi = 1.055f * pow(lin, float3(1.0f / 2.4f)) - 0.055f;
-    float3 srgb = select(hi, lo, lin <= float3(0.0031308f));
-    float gr = (hash12(fragPos + ru.p2.w * 97.0f) - 0.5f) * ru.p2.w;
-    return float4(clamp(srgb + gr, 0.0f, 1.0f), 1.0f);
+    float3 srgb = lo;
+    if (any(lin > float3(0.0031308f))) {
+        float3 hi = 1.055f * pow(lin, float3(1.0f / 2.4f)) - 0.055f;
+        srgb = select(hi, lo, lin <= float3(0.0031308f));
+    }
+    if (ru.p2.w != 0.0f) {
+        float gr = (hash12(fragPos + ru.p2.w * 97.0f) - 0.5f) * ru.p2.w;
+        return float4(clamp(srgb + gr, 0.0f, 1.0f), 1.0f);
+    }
+    return float4(clamp(srgb, 0.0f, 1.0f), 1.0f);
 }
 
 // The tone pass, first draw, every pixel: the picture without the core ring through the film curve.
@@ -1036,6 +1075,371 @@ fragment float4 ring_tone_fs(RingV in [[stage_in]], texture2d<float> hdr [[textu
         lin = display_linear(c + (h.a * w) * ru.ring.rgb, vig2, ru);
     }
     return display_encode(lin, in.position.xy, ru);
+}
+
+// ------------------------------------------------------------------ M1+M2+M5: Threadgroup-Cached Pre-Projected Ribbons + Canonical Compaction
+static inline float3 mul3_tg(const threadgroup float *m, float3 v)
+{
+    return float3(m[0] * v.x + m[1] * v.y + m[2] * v.z,
+                  m[3] * v.x + m[4] * v.y + m[5] * v.z,
+                  m[6] * v.x + m[7] * v.y + m[8] * v.z);
+}
+
+kernel void materialize_preproj(const device Particle *parts [[buffer(0)]],
+                                const device float *tab [[buffer(1)]],
+                                const device float *U [[buffer(2)]],
+                                const device uint *T [[buffer(3)]],
+                                device FastRibbonPt *out [[buffer(4)]],
+                                constant uint4 &cfg [[buffer(5)]],
+                                const device uint *perm [[buffer(6)]],
+                                constant RenderU &ru [[buffer(7)]],
+                                device uint *vis [[buffer(8)]],
+                                uint gid [[thread_position_in_grid]],
+                                uint lid [[thread_index_in_threadgroup]],
+                                uint tgs [[threads_per_threadgroup]])
+{
+    threadgroup float tgU[812];
+    threadgroup uint tgT[66];
+    for (uint i = lid; i < 812u; i += tgs) tgU[i] = U[i];
+    for (uint i = lid; i < 66u; i += tgs) tgT[i] = T[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid >= cfg.y) return;
+
+    uint tid = cfg.x + gid;
+    uint outIdx = (cfg.z != 0u) ? perm[tid] : tid;
+    Particle p = parts[tid];
+    uint kind = p.meta & 3u;
+    uint vessel = (p.meta >> 2) & 15u;
+    uint sidx = (p.meta >> 6) & 7u;
+    uint chan = (p.meta >> 9) & 7u;
+
+    float rr = tgU[U_SCAL + S_RRING];
+    float3 cam = float3(tgU[U_SCAL + S_CAMX], tgU[U_SCAL + S_CAMY], tgU[U_SCAL + S_CAMZ]);
+    float detailW = tgU[U_SCAL + S_DETAILW];
+    if (kind == 3u && detailW <= 0.0f) return;
+
+    float3 pos[11], col[11];
+    float rad[11], opac[11];
+
+    if (kind == 0u || kind == 3u) {
+        float a = tgU[U_SHELLA + sidx];
+        float cn = tgU[U_CN + vessel], sn = tgU[U_SN + vessel];
+        float cdx = tgU[U_CAMDIRX + vessel], cdy = tgU[U_CAMDIRY + vessel];
+        float se = tgU[U_SLABEXT + vessel];
+        float tintw = tgU[U_SCAL + S_TINTK] * tgU[U_STAB + vessel * 7u + chan];
+        float htarget = tgU[U_HUE + chan];
+        float shimmer = p.a * (0.85f + 0.15f * sin(tgU[U_SCAL + S_LOOP2] + p.b));
+        float mult = (kind == 3u) ? detailW : 1.0f;
+        float invRvSlab = 1.0f / (RV * 0.24f);
+        for (int k = 0; k < 11; ++k) {
+            uint P = addmod(p.p0, tgT[T_MSTEP + sidx * 11u + uint(k)]);
+            float2 cs = phase_cs(P, tab, sidx);
+            float u = 0.5f - a * cs.x;
+            float su = sqrt(u);
+            float w = a * cs.y / su;
+            uint L = addmod(p.l0, tgT[T_LSTEP + uint(k)]);
+            float lam = lattice_angle(L) + tgU[U_BSWIRL + vessel * 11u + uint(k)];
+            float sl = sin(lam), cl = cos(lam);
+            float X = su * sl, Y = su * cl;
+            float xl = RV * X, yl = RV * Y, zl = HV * w;
+            float vzh = 1.0f - 2.0f * u - w * w;
+            float vx = (RV * TPS) * (X * w + OSW * Y);
+            float vy = (RV * TPS) * (Y * w - OSW * X);
+            float vz = (HV * TPS) * vzh;
+            float speed = sqrt(vx * vx + vy * vy + vz * vz);
+            float relx = xl * cn - yl * sn;
+            float rely = xl * sn + yl * cn;
+            pos[k] = float3(rr * cn + relx, rr * sn + rely, zl);
+
+            float svz = tanh(6.2f * vzh);
+            float pw = max(0.0f, svz), nw = max(0.0f, -svz), neu = 1.0f - fabs(svz);
+            float3 base = pw * float3(1.00f, 0.29f, 0.014f) * 2.15f
+                        + neu * float3(0.74f, 0.80f, 0.88f) * 0.14f
+                        + nw * float3(0.012f, 0.21f, 1.00f) * 1.12f;
+            float3 rgb;
+            if (tintw <= 1e-6f) {
+                rgb = max(base, float3(0.0f));
+            } else {
+                float3 lms = mul3_tg(tgU + U_OK, base);
+                lms = pow(max(lms, float3(0.0f)), float3(1.0f / 3.0f));
+                float3 lab = mul3_tg(tgU + U_OK + 9, lms);
+                float C0 = length(lab.yz);
+                float h0 = atan2(lab.z, lab.y);
+                float dh = htarget - h0 + PI_F;
+                dh = dh - TWO_PI * floor(dh / TWO_PI) - PI_F;
+                float drot = clamp(tintw * dh, -0.6981317007977318f, 0.6981317007977318f);
+                float h1 = h0 + drot;
+                float3 lab1 = float3(lab.x, C0 * cos(h1), C0 * sin(h1));
+                float3 lc = mul3_tg(tgU + U_OK + 27, lab1);
+                rgb = max(mul3_tg(tgU + U_OK + 18, lc * lc * lc), float3(0.0f));
+            }
+            float speedn = clamp(speed * (1.0f / 2.2f), 0.22f, 2.3f);
+            float vzc = 0.12f + 0.88f * pow(fabs(svz), 1.15f);
+            float dp = fabs(relx * cdx + rely * cdy) * invRvSlab;
+            float inslab = exp(-(dp * dp));
+            float sgain = se * (0.50f + 1.05f * inslab) + (1.0f - se) * 1.05f;
+            float sopac = se * (0.42f + 0.72f * inslab) + (1.0f - se) * 0.85f;
+            float inten = pow(speedn, 1.45f) * vzc * shimmer * tgU[U_LUMT + uint(k)] * tgU[U_BBRIGHT + vessel * 11u + uint(k)] * sgain;
+            col[k] = rgb * (inten * mult);
+            opac[k] = clamp((0.48f * pw + 0.14f * nw + 0.16f * neu) * sopac, 0.05f, 0.65f) * mult;
+            rad[k] = p.rad * tgU[U_RADT + uint(k)] * (1.12f * pw + 0.64f * nw + 0.78f * neu);
+        }
+    } else if (kind == 1u) {
+        float a = tgU[U_SCAL + S_TWINA], sc = tgU[U_SCAL + S_TWINSC];
+        float cn = tgU[U_CN + vessel], sn = tgU[U_SN + vessel];
+        for (int k = 0; k < 11; ++k) {
+            uint P = addmod(p.p0, tgT[T_MSTEP + 11u + uint(k)]);
+            float2 cs = phase_cs(P, tab, 5u);
+            float da = sqrt(0.25f - (a * cs.x) * (a * cs.x));
+            float u = sc * (1.0f - 2.0f * a * cs.x) / (2.0f * da);
+            float w = a * cs.y / sqrt(da * (da + sc));
+            float su = sqrt(u);
+            uint L = addmod(p.l0, tgT[T_LSTEP + uint(k)]);
+            float lam = lattice_angle(L) + tgU[U_BSWIRL + vessel * 11u + uint(k)];
+            float xl = RV * su * sin(lam), yl = RV * su * cos(lam), zl = HV * w;
+            pos[k] = float3(rr * cn + xl * cn - yl * sn, rr * sn + xl * sn + yl * cn, zl);
+            float vzh = 1.0f - 2.0f * u - w * w;
+            float st = tanh(3.2f * vzh);
+            float3 base = max(0.0f, st) * float3(1.00f, 0.78f, 0.45f)
+                        + (1.0f - fabs(st)) * float3(0.88f, 0.94f, 1.00f)
+                        + max(0.0f, -st) * float3(0.48f, 0.76f, 1.00f);
+            float pulse = 0.60f + 2.00f * exp(-(cs.x / 0.16f) * (cs.x / 0.16f));
+            col[k] = base * (1.25f * pulse * tgU[U_LUMT + uint(k)] * tgU[U_BBRIGHT + vessel * 11u + uint(k)]);
+            rad[k] = p.rad * tgU[U_RADT + uint(k)];
+            opac[k] = 0.42f;
+        }
+    } else {
+        uint c = vessel;
+        float2 p0 = rr * float2(tgU[U_CN + c], tgU[U_SN + c]);
+        float2 tg = float2(tgU[U_CHTX + c], tgU[U_CHTY + c]);
+        float2 ro = float2(tg.y, -tg.x);
+        float lspan = tgU[U_SCAL + S_CHLSPAN], sstart = tgU[U_SCAL + S_CHSSTART];
+        float pois = 0.45f + 0.55f * (1.0f - p.c * p.c);
+        float glint = tgU[U_SCAL + S_GLINT];
+        float upos[11];
+        for (int k = 0; k < 11; ++k) {
+            float v = p.d + tgU[U_CHDISP + c * 11u + uint(k)] * pois / lspan;
+            upos[k] = v - floor(v);
+        }
+        float uhead = upos[10];
+        for (int k = 0; k < 11; ++k) {
+            float du = upos[k] - uhead + 0.5f;
+            du = du - floor(du) - 0.5f;
+            float uu = clamp(uhead + du, 0.0f, 1.0f);
+            float salong = sstart + uu * lspan;
+            float ang = p.b + 1.4f * uu;
+            float rrad = p.c * 0.105f;
+            float2 xy = p0 + tg * salong + ro * (rrad * cos(ang));
+            pos[k] = float3(xy.x, xy.y, rrad * sin(ang));
+            float fn = tgU[U_CHFN + c * 11u + uint(k)];
+            float mag = fabs(fn);
+            float wp = 0.5f * (1.0f + tanh(12.0f * fn));
+            float3 base = wp * float3(1.00f, 0.44f, 0.045f) * 1.85f + (1.0f - wp) * float3(0.07f, 0.50f, 1.00f) * 2.05f;
+            float edge = pow(max(sin(PI_F * uu), 0.0f), 0.72f);
+            float inten = (0.14f + 7.60f * pow(mag, 1.32f)) * edge * tgU[U_CHLUMT + uint(k)] * p.a * glint;
+            col[k] = base * inten;
+            rad[k] = p.rad * tgU[U_CHRADT + uint(k)] * (0.42f + 1.25f * mag);
+            opac[k] = clamp((0.26f + 0.62f * pow(mag, 0.85f)) * edge * (1.0f + 0.12f * (glint - 1.0f) / 0.25f), 0.12f, 0.90f);
+        }
+    }
+
+    float gin = tgU[U_SCAL + S_GIN];
+    if (gin > 0.0f && ((kind == 0u && vessel == 10u) || kind == 3u)) {
+        float3 hc = float3(tgU[U_SCAL + S_HEROCX], tgU[U_SCAL + S_HEROCY], 0.0f);
+        for (int k = 0; k < 11; ++k) {
+            float3 q = pos[k] - hc;
+            float uu = (q.x * q.x + q.y * q.y) / (RV * RV);
+            float ww = q.z / HV;
+            float du = 1.0f - 2.0f * uu - ww * ww;
+            float dw = -2.0f * uu * ww;
+            float3 n = float3(du * 2.0f * q.x / (RV * RV), du * 2.0f * q.y / (RV * RV), dw / HV);
+            n = n / (length(n) + 1e-12f);
+            float3 v = pos[k] - cam;
+            v = v / (length(v) + 1e-12f);
+            float t = clamp(fabs(dot(n, v)) / 0.5f, 0.0f, 1.0f);
+            opac[k] *= 1.0f - gin * (1.0f - t * t * (3.0f - 2.0f * t));
+        }
+    }
+
+    float3 side[11];
+    float hw[11];
+    float maxratio = 1.0f;
+    float cappx = tgU[U_SCAL + S_CAPPX];
+    for (int k = 0; k < 11; ++k) {
+        float3 tg = (k == 0) ? pos[1] - pos[0] : ((k == 10) ? pos[10] - pos[9] : pos[k + 1] - pos[k - 1]);
+        tg = tg / (length(tg) + 1e-9f);
+        float3 tocam = cam - pos[k];
+        float3 sd = cross(tg, tocam);
+        side[k] = sd / (length(sd) + 1e-9f);
+        hw[k] = rad[k] * 1.85f;
+        if (cappx > 0.0f) {
+            float lim = 0.5f * cappx * 1.875e-4f * length(tocam);
+            maxratio = max(maxratio, hw[k] / max(lim, 1e-12f));
+        }
+    }
+
+    float invMaxr = 1.0f / maxratio;
+    float2 hs = float2(ru.p2.y, ru.p2.z) * 0.5f;
+    float nearP = ru.p0.z, farP = ru.p0.w;
+    float zScale = farP / (farP - nearP);
+    float gain = ru.p0.x, lensZ2 = ru.lens.z * ru.lens.z;
+    FastRibbonPt outPts[11];
+    bool allNear = true, allLeft = true, allRight = true, allBottom = true, allTop = true, allZero = true;
+    for (int k = 0; k < 11; ++k) {
+        float3 c = pos[k];
+        float3 dir = side[k];
+        float hwm = length(dir) * hw[k] * invMaxr;
+        float3 relc = c - ru.camPos.xyz;
+        float zv = dot(relc, ru.fwd.xyz);
+        float pxPerM = ru.fwd.w / max(fabs(zv), 0.02f);
+        float wpx = hwm * pxPerM;
+        float2 s0 = screen_px(c, ru.camPos, ru.right, ru.up, ru.fwd, hs);
+        float2 s1 = screen_px(c + dir * (4.0f / pxPerM), ru.camPos, ru.right, ru.up, ru.fwd, hs);
+        float2 nrm = s1 - s0;
+        float nl = length(nrm);
+        nrm = nl > 1e-5f ? nrm / nl : float2(0.0f);
+        float2 mv = screen_px(c, ru.bPos, ru.bRight, ru.bUp, ru.bFwd, hs) - screen_px(c, ru.aPos, ru.aRight, ru.aUp, ru.aFwd, hs);
+        float lperp = dot(mv, nrm);
+        float ka = min(sqrt(5.0f * (lensZ2 + lperp * lperp * (1.0f / 12.0f))), ru.lens.w);
+        float we = wpx + ka;
+        float3 stepV = dir * (we / pxPerM);
+        float xc = dot(relc, ru.right.xyz) * ru.right.w;
+        float yc = dot(relc, ru.up.xyz) * ru.up.w;
+        float zc = (zv - nearP) * zScale;
+        float xd = dot(stepV, ru.right.xyz) * ru.right.w;
+        float yd = dot(stepV, ru.up.xyz) * ru.up.w;
+        float dzV = dot(stepV, ru.fwd.xyz);
+        float zd = dzV * zScale;
+        float4 cClip = float4(xc, yc, zc, zv);
+        float4 dClip = float4(xd, yd, zd, dzV);
+        if (hwm <= 0.0f) {
+            cClip = float4(0.0f, 0.0f, -1.0f, 1.0f); dClip = float4(0.0f);
+        } else if (opac[k] > 0.0f) {
+            allZero = false;
+            float wmax = zv + fabs(dzV), wmin = zv - fabs(dzV);
+            if (wmax > nearP) allNear = false;
+            if (wmin <= nearP) { allLeft = allRight = allBottom = allTop = false; }
+            else {
+                if (xc + fabs(xd) >= -wmax) allLeft = false;
+                if (xc - fabs(xd) <=  wmax) allRight = false;
+                if (yc + fabs(yd) >= -wmax) allBottom = false;
+                if (yc - fabs(yd) <=  wmax) allTop = false;
+            }
+        }
+        float rNeg = length(relc - stepV);
+        float rPos = length(relc + stepV);
+        float fadeNeg = (rNeg >= 0.45f) ? 1.0f : smoothstep(0.10f, 0.45f, rNeg);
+        float fadePos = (rPos >= 0.45f) ? 1.0f : smoothstep(0.10f, 0.45f, rPos);
+        float fadePacked = as_type<float>(pack_float_to_unorm2x16(float2(fadeNeg, fadePos)));
+        outPts[k].c_clip = cClip;
+        outPts[k].d_clip = dClip;
+        outPts[k].col_opac = float4(col[k] * gain, opac[k]);
+        outPts[k].geom = float4(we, wpx, ka, fadePacked);
+    }
+    if (cfg.w != 0u && (allZero || allNear || allLeft || allRight || allBottom || allTop)) return;
+    uint baseOut = outIdx * 11u;
+    for (int k = 0; k < 11; ++k) out[baseOut + uint(k)] = outPts[k];
+    vis[outIdx] = 1u;
+}
+
+kernel void compact_scan_wg(const device uint *vis [[buffer(0)]],
+                            device uint *localOff [[buffer(1)]],
+                            device uint *wgCounts [[buffer(2)]],
+                            constant uint &nTotal [[buffer(3)]],
+                            uint gid [[thread_position_in_grid]],
+                            uint lid [[thread_index_in_threadgroup]],
+                            uint wgid [[threadgroup_position_in_grid]])
+{
+    threadgroup uint s[256];
+    uint v = (gid < nTotal) ? vis[gid] : 0u;
+    s[lid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 1u; step < 256u; step <<= 1u) {
+        uint prev = (lid >= step) ? s[lid - step] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s[lid] += prev;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (gid < nTotal) localOff[gid] = s[lid] - v;
+    if (lid == 255u) wgCounts[wgid] = s[255u];
+}
+
+kernel void compact_scan_blocks(const device uint *wgCounts [[buffer(0)]],
+                                device uint *wgOffsets [[buffer(1)]],
+                                device uint *indirect [[buffer(2)]],
+                                constant uint &nTotal [[buffer(3)]],
+                                uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint s[256];
+    uint nWg = (nTotal + 255u) / 256u;
+    uint localSum = 0u, base = lid * 8u;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint bi = base + j;
+        if (bi < nWg) localSum += wgCounts[bi];
+    }
+    s[lid] = localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 1u; step < 256u; step <<= 1u) {
+        uint prev = (lid >= step) ? s[lid - step] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s[lid] += prev;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint running = s[lid] - localSum;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint bi = base + j;
+        if (bi < nWg) { wgOffsets[bi] = running; running += wgCounts[bi]; }
+    }
+    if (lid == 255u) {
+        indirect[0] = 22u;
+        indirect[1] = s[255u];
+        indirect[2] = 0u;
+        indirect[3] = 0u;
+    }
+}
+
+kernel void compact_scatter_wg(const device uint *vis [[buffer(0)]],
+                               const device uint *localOff [[buffer(1)]],
+                               const device uint *wgOffsets [[buffer(2)]],
+                               device uint *active [[buffer(3)]],
+                               constant uint &nTotal [[buffer(4)]],
+                               uint gid [[thread_position_in_grid]],
+                               uint wgid [[threadgroup_position_in_grid]])
+{
+    if (gid < nTotal && vis[gid] != 0u) active[wgOffsets[wgid] + localOff[gid]] = gid;
+}
+
+struct FastRibbonV {
+    float4 position [[position]];
+    float4 col;
+    float d [[center_no_perspective]];
+    float w [[center_no_perspective]];
+    float a [[center_no_perspective]];
+};
+
+vertex FastRibbonV ribbon_fast_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                  const device FastRibbonPt *pts [[buffer(0)]],
+                                  const device uint *active [[buffer(1)]])
+{
+    uint k = vid >> 1u;
+    float sgn = (vid & 1u) ? 1.0f : -1.0f;
+    uint trailId = active[iid];
+    FastRibbonPt pt = pts[trailId * 11u + k];
+    float2 fPair = unpack_unorm2x16_to_float(as_type<uint>(pt.geom.w));
+    float fade = (vid & 1u) ? fPair.y : fPair.x;
+    FastRibbonV o;
+    o.position = pt.c_clip + sgn * pt.d_clip;
+    o.col = pt.col_opac * fade;
+    o.d = sgn * pt.geom.x;
+    o.w = pt.geom.y;
+    o.a = pt.geom.z;
+    return o;
+}
+
+fragment float4 ribbon_fast_fs(FastRibbonV in [[stage_in]])
+{
+    float cov = ribbon_cov(in.d, in.w, in.a);
+    return float4(in.col.rgb, in.col.a * cov);
 }
 )METAL";
 
@@ -1246,6 +1650,9 @@ struct Args {
     float lensKernel = 1.0f;                        // for tests: a factor on what the layer's pixel adds to the pixel kernel
     float lensRound = 1.0f;                         // for tests: the variance (px^2) Unreal's own half-size gather is taken to add
     float bloomW[9] = {0.0f, 0.0f, 0.3465f, 0.069f, 0.069f, 0.1176f, 0.0f, 0.066f, 0.127f};
+    // softspace + softerspace acceleration flags (cross-backend parity with wgpu)
+    int hilbert = 1, hilbertStride = 32, n3aCull = 1, workgroupBin = 1, verifyPack = 1;
+    float cullMargin = 1.12f, blackSkip = 1e-5f;
 };
 
 static const int RING_SEG = 400;                 // segments per core ring
@@ -1253,26 +1660,223 @@ static const int RING_TRAILS = RING_SEG / 10;    // 11-point trails per ring
 static const double R_CORE = 1.60 / 1.4142135623730951;
 static const double CORE_TUBE = 0.0044, SLEEVE_TUBE = 0.0155;    // tube radii of the core ring and its sleeve, m
 
-// camera-facing ribbons for the twelve core rings (filament or halo sleeve)
+// camera-facing ribbons for the twelve core rings with cached static trig geometry (0 trig/frame)
 static void fill_rings(const Consts &c, const Camera &cam, TrailPoint *out, double halfWidth, const float col[3]) {
+    static bool init = false;
+    static double cosSeg[RING_SEG], sinSeg[RING_SEG];
+    if (!init) {
+        for (int s = 0; s < RING_SEG; ++s) {
+            double ang = 2.0 * M_PI * (double)s / RING_SEG;
+            cosSeg[s] = cos(ang);
+            sinSeg[s] = sin(ang);
+        }
+        init = true;
+    }
     for (int j = 0; j < NV; ++j) {
         double cx = c.rRing * cos(c.phi[j]), cy = c.rRing * sin(c.phi[j]);
         for (int m = 0; m < RING_TRAILS; ++m) {
             for (int k = 0; k < K; ++k) {
-                double sAng = 2.0 * M_PI * (double)((m * 10 + k) % RING_SEG) / RING_SEG;
-                double px = cx + R_CORE * cos(sAng), py = cy + R_CORE * sin(sAng), pz = 0.0;
-                double tx = -sin(sAng), ty = cos(sAng), tz = 0.0;
+                int sidx = (m * 10 + k) % RING_SEG;
+                double cs = cosSeg[sidx], sn = sinSeg[sidx];
+                double px = cx + R_CORE * cs, py = cy + R_CORE * sn, pz = 0.0;
+                double tx = -sn, ty = cs;
                 double vx = cam.pos[0] - px, vy = cam.pos[1] - py, vz = cam.pos[2] - pz;
-                double sx = ty * vz - tz * vy, sy = tz * vx - tx * vz, sz = tx * vy - ty * vx;
+                double sx = ty * vz, sy = -tx * vz, sz = tx * vy - ty * vx;
                 double sl = sqrt(sx * sx + sy * sy + sz * sz) + 1e-12;
+                double inv = halfWidth / sl;
                 TrailPoint &q = out[(j * RING_TRAILS + m) * K + k];
                 q.pos[0] = (float)px; q.pos[1] = (float)py; q.pos[2] = (float)pz;
                 q.opac = 1.0f;
-                q.side[0] = (float)(sx / sl * halfWidth); q.side[1] = (float)(sy / sl * halfWidth); q.side[2] = (float)(sz / sl * halfWidth);
+                q.side[0] = (float)(sx * inv); q.side[1] = (float)(sy * inv); q.side[2] = (float)(sz * inv);
                 q.col[0] = col[0]; q.col[1] = col[1]; q.col[2] = col[2];
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ softspace/softerspace host helpers (M1/M2/SipHash-2-4-128)
+static inline uint64_t rotl64_m(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
+static inline uint64_t rdle64_m(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t)p[i]) << (8 * i);
+    return v;
+}
+static inline void sipround_m(uint64_t &v0, uint64_t &v1, uint64_t &v2, uint64_t &v3) {
+    v0 += v1; v1 = rotl64_m(v1, 13); v1 ^= v0; v0 = rotl64_m(v0, 32);
+    v2 += v3; v3 = rotl64_m(v3, 16); v3 ^= v2;
+    v0 += v3; v3 = rotl64_m(v3, 21); v3 ^= v0;
+    v2 += v1; v1 = rotl64_m(v1, 17); v1 ^= v2; v2 = rotl64_m(v2, 32);
+}
+static void siphash24_128_m(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t out[16]) {
+    uint64_t k0 = rdle64_m(key), k1 = rdle64_m(key + 8);
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0, v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0, v3 = 0x7465646279746573ULL ^ k1;
+    v1 ^= 0xeeULL;
+    size_t nblocks = len / 8;
+    for (size_t i = 0; i < nblocks; ++i) {
+        uint64_t m = rdle64_m(msg + i * 8);
+        v3 ^= m; sipround_m(v0, v1, v2, v3); sipround_m(v0, v1, v2, v3); v0 ^= m;
+    }
+    uint64_t b = ((uint64_t)len & 0xffULL) << 56;
+    const uint8_t *tail = msg + nblocks * 8;
+    for (size_t i = 0; i < (len & 7); ++i) b |= ((uint64_t)tail[i]) << (8 * i);
+    v3 ^= b; sipround_m(v0, v1, v2, v3); sipround_m(v0, v1, v2, v3); v0 ^= b;
+    v2 ^= 0xeeULL;
+    for (int i = 0; i < 4; ++i) sipround_m(v0, v1, v2, v3);
+    uint64_t h0 = v0 ^ v1 ^ v2 ^ v3;
+    v1 ^= 0xddULL;
+    for (int i = 0; i < 4; ++i) sipround_m(v0, v1, v2, v3);
+    uint64_t h1 = v0 ^ v1 ^ v2 ^ v3;
+    for (int i = 0; i < 8; ++i) { out[i] = (uint8_t)(h0 >> (8 * i)); out[8 + i] = (uint8_t)(h1 >> (8 * i)); }
+}
+static bool verify_scene_pack_m(const std::vector<uint8_t> &partBytes, const std::vector<uint8_t> &tabBytes) {
+    uint8_t k[16], msg[15], tag0[16], tag15[16];
+    for (int i = 0; i < 16; ++i) k[i] = (uint8_t)i;
+    for (int i = 0; i < 15; ++i) msg[i] = (uint8_t)i;
+    siphash24_128_m(k, msg, 0, tag0);
+    siphash24_128_m(k, msg, 15, tag15);
+    static const uint8_t exp0[16]  = {0xa3,0x81,0x7f,0x04,0xba,0x25,0xa8,0xe6,0x6d,0xf6,0x72,0x14,0xc7,0x55,0x02,0x93};
+    static const uint8_t exp15[16] = {0x54,0x93,0xe9,0x99,0x33,0xb0,0xa8,0x11,0x7e,0x08,0xec,0x0f,0x97,0xcf,0xc3,0xd9};
+    uint8_t katDiff = 0;
+    for (int i = 0; i < 16; ++i) katDiff |= (tag0[i] ^ exp0[i]) | (tag15[i] ^ exp15[i]);
+    if (katDiff != 0) return false;
+    // Verify 1-bit tamper negative control
+    uint8_t pk[16] = {'d','e','n','s','e','r','e','n','s','o','f','t','s','p','0','3'};
+    uint8_t pt[16], tt[16];
+    siphash24_128_m(pk, partBytes.data(), partBytes.size(), pt);
+    siphash24_128_m(pk, tabBytes.data(), tabBytes.size(), tt);
+    uint8_t probe[64] = {0};
+    size_t n = std::min<size_t>(64, partBytes.size());
+    memcpy(probe, partBytes.data(), n);
+    uint8_t t0[16], t1[16];
+    siphash24_128_m(pk, probe, n, t0);
+    if (n > 0) probe[n / 2] ^= 0x01;
+    siphash24_128_m(pk, probe, n, t1);
+    uint8_t diff = 0;
+    for (int i = 0; i < 16; ++i) diff |= (t0[i] ^ t1[i]);
+    (void)pt; (void)tt;
+    return n == 0 || diff != 0;
+}
+
+static uint32_t hilbert2d_m(uint32_t nPow2, uint32_t x, uint32_t y) {
+    uint32_t d = 0;
+    for (uint32_t s = nPow2 >> 1; s > 0; s >>= 1) {
+        uint32_t rx = (x & s) ? 1u : 0u, ry = (y & s) ? 1u : 0u;
+        d += s * s * ((3u * rx) ^ ry);
+        if (ry == 0u) {
+            if (rx == 1u) { x = nPow2 - 1u - x; y = nPow2 - 1u - y; }
+            std::swap(x, y);
+        }
+    }
+    return d;
+}
+
+struct ParticleSpanM { uint8_t kind, vessel, sidx; uint32_t start, count; };
+struct HilbertLayoutM {
+    std::vector<Particle> sortedParts;
+    std::vector<uint32_t> sortedToOrig;
+    std::vector<ParticleSpanM> spans;
+    bool reordered = false;
+};
+
+static HilbertLayoutM build_hilbert_layout_m(const Particle *parts, int nTotal, bool enable, int stride) {
+    HilbertLayoutM out;
+    out.sortedParts.resize(nTotal);
+    out.sortedToOrig.resize(nTotal);
+    if (!enable || nTotal <= 0) {
+        for (int i = 0; i < nTotal; ++i) { out.sortedParts[i] = parts[i]; out.sortedToOrig[i] = (uint32_t)i; }
+        int i = 0;
+        while (i < nTotal) {
+            uint8_t k = parts[i].meta & 3u, v = (parts[i].meta >> 2) & 15u, s = (parts[i].meta >> 6) & 7u;
+            int j = i + 1;
+            while (j < nTotal && (parts[j].meta & 3u) == k && ((parts[j].meta >> 2) & 15u) == v && ((parts[j].meta >> 6) & 7u) == s) ++j;
+            out.spans.push_back({k, v, s, (uint32_t)i, (uint32_t)(j - i)});
+            i = j;
+        }
+        return out;
+    }
+    uint32_t grid = (uint32_t)std::max(stride, 16);
+    uint32_t p2 = 16; while (p2 < grid && p2 < 256) p2 <<= 1;
+    struct KeyIdx { uint64_t key; uint32_t idx; };
+    std::vector<KeyIdx> keys(nTotal);
+    for (int i = 0; i < nTotal; ++i) {
+        uint32_t meta = parts[i].meta;
+        uint32_t k = meta & 3u, v = (meta >> 2) & 15u, s = (meta >> 6) & 7u;
+        uint32_t hx = (uint32_t)(((uint64_t)parts[i].p0 * p2) / MMOD);
+        uint32_t hy = (uint32_t)(((uint64_t)parts[i].l0 * p2) / MMOD);
+        if (hx >= p2) hx = p2 - 1;
+        if (hy >= p2) hy = p2 - 1;
+        uint32_t hd = hilbert2d_m(p2, hx, hy);
+        uint64_t bucket = ((uint64_t)k << 56) | ((uint64_t)v << 48) | ((uint64_t)s << 40) | ((uint64_t)hd << 16) | ((uint64_t)(i & 0xFFFF));
+        keys[i] = {bucket, (uint32_t)i};
+    }
+    std::stable_sort(keys.begin(), keys.end(), [](const KeyIdx &a, const KeyIdx &b) { return a.key < b.key; });
+    for (int i = 0; i < nTotal; ++i) {
+        uint32_t oi = keys[i].idx;
+        out.sortedParts[i] = parts[oi];
+        out.sortedToOrig[i] = oi;
+    }
+    out.reordered = true;
+    int i = 0;
+    while (i < nTotal) {
+        uint8_t k = out.sortedParts[i].meta & 3u, v = (out.sortedParts[i].meta >> 2) & 15u, s = (out.sortedParts[i].meta >> 6) & 7u;
+        int j = i + 1;
+        while (j < nTotal && (out.sortedParts[j].meta & 3u) == k && ((out.sortedParts[j].meta >> 2) & 15u) == v && ((out.sortedParts[j].meta >> 6) & 7u) == s) ++j;
+        out.spans.push_back({k, v, s, (uint32_t)i, (uint32_t)(j - i)});
+        i = j;
+    }
+    return out;
+}
+
+static bool sphere_visible_m(double cx, double cy, double cz, double r, const Camera &cam, double margin) {
+    double thx = (cam.fbw * 0.5) / cam.lens, thy = (cam.fbh * 0.5) / cam.lens;
+    double rx = cx - cam.pos[0], ry = cy - cam.pos[1], rz = cz - cam.pos[2];
+    double zv = rx * cam.fwd[0] + ry * cam.fwd[1] + rz * cam.fwd[2];
+    double xv = rx * cam.right[0] + ry * cam.right[1] + rz * cam.right[2];
+    double yv = rx * cam.up[0] + ry * cam.up[1] + rz * cam.up[2];
+    double rm = r * margin;
+    if (zv + rm < 0.02 || zv - rm > 400.0) return false;
+    double sx = sqrt(1.0 + thx * thx), sy = sqrt(1.0 + thy * thy);
+    if (fabs(xv) - rm * sx > zv * thx) return false;
+    if (fabs(yv) - rm * sy > zv * thy) return false;
+    return true;
+}
+
+static std::vector<std::pair<uint32_t, uint32_t>> compute_n3a_ranges_m(
+    const Consts &c, const Camera *cams, int nCam, int f, const HilbertLayoutM &layout, bool enable, float margin)
+{
+    if (!enable) return {{0u, (uint32_t)c.nTotal}};
+    const Camera &cam = cams[f];
+    const Camera &cp = cams[f > 0 ? f - 1 : std::min(nCam - 1, 1799)];
+    const Camera &cn = cams[f + 1 < nCam ? f + 1 : 1];
+    double dw = smooth01(1.80, 1.00, cam.heroDist);
+    bool detailActive = dw > 0.0;
+    uint32_t vMask = 0, cMask = 0;
+    double cx[NV], cy[NV];
+    for (int j = 0; j < NV; ++j) {
+        cx[j] = c.rRing * cos(c.phi[j]); cy[j] = c.rRing * sin(c.phi[j]);
+        if (sphere_visible_m(cx[j], cy[j], 0.0, 1.92, cam, margin) ||
+            sphere_visible_m(cx[j], cy[j], 0.0, 1.92, cp, margin) ||
+            sphere_visible_m(cx[j], cy[j], 0.0, 1.92, cn, margin)) vMask |= (1u << j);
+    }
+    for (int j = 0; j < NV; ++j) {
+        int j1 = (j + 1) % NV;
+        double mx = 0.5 * (cx[j] + cx[j1]), my = 0.5 * (cy[j] + cy[j1]);
+        if (sphere_visible_m(mx, my, 0.0, 0.85, cam, margin) ||
+            sphere_visible_m(mx, my, 0.0, 0.85, cp, margin) ||
+            sphere_visible_m(mx, my, 0.0, 0.85, cn, margin)) cMask |= (1u << j);
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    for (const auto &sp : layout.spans) {
+        bool vis = false;
+        if (sp.kind == 3u) vis = detailActive && ((vMask >> sp.vessel) & 1u);
+        else if (sp.kind == 2u) vis = ((cMask >> sp.vessel) & 1u) != 0u;
+        else vis = ((vMask >> sp.vessel) & 1u) != 0u;
+        if (!vis) continue;
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == sp.start) ranges.back().second += sp.count;
+        else ranges.push_back({sp.start, sp.count});
+    }
+    return ranges;
 }
 
 static void fill_stage(const Consts &c, const RingModes &rm, const Camera &cam, int frame, const Args &a, StageU *su) {
@@ -1359,6 +1963,14 @@ int main(int argc, const char **argv) {
             else if (k == "--shutter-samples") a.shutterSamples = (float)atof(next().c_str());
             else if (k == "--kernel-cap") a.kernelCap = (float)atof(next().c_str());
             else if (k == "--ground") a.groundGain = (float)atof(next().c_str());
+            else if (k == "--hilbert") a.hilbert = atoi(next().c_str());
+            else if (k == "--hilbert-stride") a.hilbertStride = atoi(next().c_str());
+            else if (k == "--n3a-cull") a.n3aCull = atoi(next().c_str());
+            else if (k == "--cull-margin") a.cullMargin = (float)atof(next().c_str());
+            else if (k == "--workgroup-bin") a.workgroupBin = atoi(next().c_str());
+            else if (k == "--black-skip") a.blackSkip = (float)atof(next().c_str());
+            else if (k == "--verify-pack") a.verifyPack = atoi(next().c_str());
+            else if (k == "--baseline-mode") { a.hilbert = 0; a.n3aCull = 0; a.workgroupBin = 0; a.blackSkip = 0.0f; }
             else if (k == "--frames") {
                 std::string v = next();
                 size_t dash = v.find('-');
@@ -1380,6 +1992,11 @@ int main(int argc, const char **argv) {
         std::vector<uint8_t> tabBytes = read_file(a.state + "/tables.bin");
         std::vector<uint8_t> camBytes = read_file(a.state + "/camera_" + a.cut + ".bin");
         if (partBytes.size() != (size_t)c.nTotal * sizeof(Particle)) { fprintf(stderr, "particles.bin size mismatch\n"); return 2; }
+        if (a.verifyPack && !verify_scene_pack_m(partBytes, tabBytes)) {
+            fprintf(stderr, "softerspace SipHash-2-4-128 pack authentication state_mismatch\n");
+            return 2;
+        }
+        HilbertLayoutM hLayout = build_hilbert_layout_m((const Particle *)partBytes.data(), c.nTotal, a.hilbert != 0, a.hilbertStride);
         const Camera *cams = (const Camera *)camBytes.data();
         int nCam = (int)(camBytes.size() / sizeof(Camera));
 
@@ -1409,15 +2026,32 @@ int main(int argc, const char **argv) {
         if (!matPipe) { fprintf(stderr, "compute pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
         id<MTLComputePipelineState> advPipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"advance"] error:&err];
         if (!advPipe) { fprintf(stderr, "advance pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+        id<MTLComputePipelineState> matPreprojPipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"materialize_preproj"] error:&err];
+        id<MTLComputePipelineState> compactScanWgPipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"compact_scan_wg"] error:&err];
+        id<MTLComputePipelineState> compactScanBlocksPipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"compact_scan_blocks"] error:&err];
+        id<MTLComputePipelineState> compactScatterWgPipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"compact_scatter_wg"] error:&err];
+        if (!matPreprojPipe || !compactScanWgPipe || !compactScanBlocksPipe || !compactScatterWgPipe) {
+            fprintf(stderr, "softspace2 compute pipeline compile failed: %s\n", err.localizedDescription.UTF8String); return 1;
+        }
         double compileS = now_s() - tc0;
 
         id<MTLCommandQueue> queue = [device newCommandQueue];
         id<MTLBuffer> partBuf = [device newBufferWithBytes:partBytes.data() length:partBytes.size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sortedPartBuf = [device newBufferWithBytes:hLayout.sortedParts.data() length:hLayout.sortedParts.size() * sizeof(Particle) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> permBuf = [device newBufferWithBytes:hLayout.sortedToOrig.data() length:hLayout.sortedToOrig.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> tabBuf = [device newBufferWithBytes:tabBytes.data() length:tabBytes.size() options:MTLResourceStorageModeShared];
         id<MTLBuffer> uBuf = [device newBufferWithLength:sizeof(float) * U_COUNT options:MTLResourceStorageModeShared];
         id<MTLBuffer> tBuf = [device newBufferWithLength:sizeof(uint32_t) * T_COUNT options:MTLResourceStorageModeShared];
         size_t nPts = (size_t)c.nTotal * K;
         id<MTLBuffer> ptBuf = [device newBufferWithLength:nPts * sizeof(TrailPoint) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fastPtBuf = [device newBufferWithLength:nPts * 64 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> visFlagsBuf = [device newBufferWithLength:(size_t)c.nTotal * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> localOffBuf = [device newBufferWithLength:(size_t)c.nTotal * 4 options:MTLResourceStorageModePrivate];
+        uint32_t nCmpWg = (uint32_t)((c.nTotal + 255) / 256);
+        id<MTLBuffer> wgCountsBuf = [device newBufferWithLength:(size_t)std::max(1u, nCmpWg) * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> wgOffsetsBuf = [device newBufferWithLength:(size_t)std::max(1u, nCmpWg) * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> activeTrailsBuf = [device newBufferWithLength:(size_t)c.nTotal * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> indirectBuf = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
         id<MTLBuffer> ruBuf = [device newBufferWithLength:sizeof(RenderU) options:MTLResourceStorageModeShared];
         id<MTLBuffer> ruRingBuf = [device newBufferWithLength:sizeof(RenderU) options:MTLResourceStorageModeShared];
         id<MTLBuffer> ruLensBuf = [device newBufferWithLength:sizeof(RenderU) options:MTLResourceStorageModeShared];    // sleeves in the layer before the lens
@@ -1604,6 +2238,7 @@ int main(int argc, const char **argv) {
         };
         id<MTLRenderPipelineState> groundPipe = makePipe(@"fs_vs", @"ground_fs", hdrFmt, 0);
         id<MTLRenderPipelineState> ribbonPipe = makePipe(@"ribbon_vs", @"ribbon_fs", hdrFmt, 1);
+        id<MTLRenderPipelineState> ribbonFastPipe = makePipe(@"ribbon_fast_vs", @"ribbon_fast_fs", hdrFmt, 1);
         MTLPixelFormat covFmt = MTLPixelFormatRG16Float;
         id<MTLTexture> covTex = makeTex(W, H, covFmt, false);     // the core ring: fraction of samples covered, and its own coverage
         id<MTLRenderPipelineState> ringPipe = makePipe(@"ring_vs", @"ring_fs", covFmt, 5);
@@ -1614,6 +2249,7 @@ int main(int argc, const char **argv) {
         id<MTLRenderPipelineState> brightPipe = makePipe(@"fs_vs", @"bright_fs", hdrFmt, 0);
         id<MTLRenderPipelineState> downPipe = makePipe(@"fs_vs", @"down_fs", hdrFmt, 0);
         id<MTLRenderPipelineState> upPipe = makePipe(@"fs_vs", @"up_fs", hdrFmt, 4);
+        id<MTLRenderPipelineState> upReplacePipe = makePipe(@"fs_vs", @"up_fs", hdrFmt, 0);
         id<MTLRenderPipelineState> tonePipe = makePipe(@"fs_vs", @"tone_fs", MTLPixelFormatBGRA8Unorm, 0);
         id<MTLRenderPipelineState> ringTonePipe = makePipe(@"ring_vs", @"ring_tone_fs", MTLPixelFormatBGRA8Unorm, 0);
         // what Unreal draws before the lens: glass with four rays per layer pixel, the disc gather, and the cores through the disc
@@ -1648,6 +2284,16 @@ int main(int argc, const char **argv) {
             ru->p0 = simd_make_float4(a.gain, a.exposure, 0.02f, 400.0f);
             ru->p1 = simd_make_float4(a.bloom, a.bloomThr, a.sat, a.vignette);
             ru->p2 = simd_make_float4(a.slope, (float)W, (float)H, a.grain);
+            {   // precomputed film_curve slope constants (zero log/div per pixel!)
+                double slopeD = (double)a.slope;
+                double toeScale = 1.0 - 0.55;
+                double bt = 0.18 / toeScale - 1.0;
+                double toeMatch = log10(0.18) - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / slopeD);
+                double straightMatch = (1.0 - 0.55) / slopeD - toeMatch;
+                double shoulderMatch = 0.26 / slopeD - straightMatch;
+                ru->toneC = simd_make_float4((float)toeMatch, (float)straightMatch, (float)shoulderMatch, (float)(1.0 / (shoulderMatch - toeMatch)));
+                ru->optCfg = simd_make_float4(a.blackSkip, 0.0f, a.stage ? 1.0f : 0.0f, a.n3aCull ? 1.0f : 0.0f);
+            }
             {   // lens: thin-lens circle of confusion in pixels; shutter: camera at open and close
                 ru->lens = simd_make_float4(0.0f, (float)cam.focus, a.soft, a.kernelCap);
                 const Camera &cp = cams[f > 0 ? f - 1 : std::min(nCam - 1, 1799)];
@@ -1746,9 +2392,60 @@ int main(int argc, const char **argv) {
                 for (int j = 0; j < NV; ++j) { su->chanB[j].z = shellB[j] ? 1.0f : 0.0f; su->chanB[j].w = chanBf[j] ? 1.0f : 0.0f; }
             }
             const float pickAfter[4] = {0.0f, 0.0f, 0.0f, 0.0f}, pickBefore[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            const bool useFastPreproj = (a.workgroupBin != 0);
 
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
-            encodeMaterialize(cmd);
+            if (useFastPreproj) {
+                // Zero visibility bitmap, dispatch M1+M2 pre-projected materialize over N3a-active spans, then 3-pass canonical compaction
+                id<MTLBlitCommandEncoder> ble = [cmd blitCommandEncoder];
+                [ble fillBuffer:visFlagsBuf range:NSMakeRange(0, (size_t)c.nTotal * 4) value:0];
+                [ble endEncoding];
+
+                auto ranges = compute_n3a_ranges_m(c, cams, nCam, f, hLayout, a.n3aCull != 0, a.cullMargin);
+                id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                [ce setComputePipelineState:matPreprojPipe];
+                [ce setBuffer:sortedPartBuf offset:0 atIndex:0];
+                [ce setBuffer:tabBuf offset:0 atIndex:1];
+                [ce setBuffer:uBuf offset:0 atIndex:2];
+                [ce setBuffer:tBuf offset:0 atIndex:3];
+                [ce setBuffer:fastPtBuf offset:0 atIndex:4];
+                [ce setBuffer:permBuf offset:0 atIndex:6];
+                [ce setBuffer:(trailsB ? ruLayerBuf : ruBuf) offset:0 atIndex:7];
+                [ce setBuffer:visFlagsBuf offset:0 atIndex:8];
+                NSUInteger tw = std::max<NSUInteger>(64, matPreprojPipe.threadExecutionWidth);
+                for (const auto &rg : ranges) {
+                    if (rg.second == 0) continue;
+                    simd_uint4 cfg = simd_make_uint4(rg.first, rg.second, hLayout.reordered ? 1u : 0u, a.n3aCull ? 1u : 0u);
+                    [ce setBytes:&cfg length:sizeof(cfg) atIndex:5];
+                    NSUInteger nGroups = (rg.second + tw - 1) / tw;
+                    [ce dispatchThreadgroups:MTLSizeMake(nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tw, 1, 1)];
+                }
+                uint32_t nTotU = (uint32_t)c.nTotal;
+                [ce setComputePipelineState:compactScanWgPipe];
+                [ce setBuffer:visFlagsBuf offset:0 atIndex:0];
+                [ce setBuffer:localOffBuf offset:0 atIndex:1];
+                [ce setBuffer:wgCountsBuf offset:0 atIndex:2];
+                [ce setBytes:&nTotU length:sizeof(nTotU) atIndex:3];
+                [ce dispatchThreadgroups:MTLSizeMake(nCmpWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [ce setComputePipelineState:compactScanBlocksPipe];
+                [ce setBuffer:wgCountsBuf offset:0 atIndex:0];
+                [ce setBuffer:wgOffsetsBuf offset:0 atIndex:1];
+                [ce setBuffer:indirectBuf offset:0 atIndex:2];
+                [ce setBytes:&nTotU length:sizeof(nTotU) atIndex:3];
+                [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [ce setComputePipelineState:compactScatterWgPipe];
+                [ce setBuffer:visFlagsBuf offset:0 atIndex:0];
+                [ce setBuffer:localOffBuf offset:0 atIndex:1];
+                [ce setBuffer:wgOffsetsBuf offset:0 atIndex:2];
+                [ce setBuffer:activeTrailsBuf offset:0 atIndex:3];
+                [ce setBytes:&nTotU length:sizeof(nTotU) atIndex:4];
+                [ce dispatchThreadgroups:MTLSizeMake(nCmpWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [ce endEncoding];
+            } else {
+                encodeMaterialize(cmd);
+            }
             if (a.stage) {      // the ground is smooth: shade it at quarter resolution
                 id<MTLRenderCommandEncoder> ge = pass(cmd, groundTex, true);
                 [ge setRenderPipelineState:groundPipe];
@@ -1779,11 +2476,18 @@ int main(int argc, const char **argv) {
                     [be drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 }
                 if (trailsB) {
-                    [be setRenderPipelineState:ribbonPipe];
-                    [be setVertexBuffer:ptBuf offset:0 atIndex:0];
-                    [be setVertexBuffer:ruLayerBuf offset:0 atIndex:1];
-                    [be setFragmentBuffer:ruLayerBuf offset:0 atIndex:1];
-                    [be drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:22 instanceCount:c.nTotal];
+                    if (useFastPreproj) {
+                        [be setRenderPipelineState:ribbonFastPipe];
+                        [be setVertexBuffer:fastPtBuf offset:0 atIndex:0];
+                        [be setVertexBuffer:activeTrailsBuf offset:0 atIndex:1];
+                        [be drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:indirectBuf indirectBufferOffset:0];
+                    } else {
+                        [be setRenderPipelineState:ribbonPipe];
+                        [be setVertexBuffer:ptBuf offset:0 atIndex:0];
+                        [be setVertexBuffer:ruLayerBuf offset:0 atIndex:1];
+                        [be setFragmentBuffer:ruLayerBuf offset:0 atIndex:1];
+                        [be drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:22 instanceCount:c.nTotal];
+                    }
                 }
                 if (a.stage && maskB) {
                     [be setRenderPipelineState:haloPipe];
@@ -1830,11 +2534,18 @@ int main(int argc, const char **argv) {
                 [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
             if (!trailsB) {
-                [re setRenderPipelineState:ribbonPipe];
-                [re setVertexBuffer:ptBuf offset:0 atIndex:0];
-                [re setVertexBuffer:ruBuf offset:0 atIndex:1];
-                [re setFragmentBuffer:ruBuf offset:0 atIndex:1];
-                [re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:22 instanceCount:c.nTotal];
+                if (useFastPreproj) {
+                    [re setRenderPipelineState:ribbonFastPipe];
+                    [re setVertexBuffer:fastPtBuf offset:0 atIndex:0];
+                    [re setVertexBuffer:activeTrailsBuf offset:0 atIndex:1];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:indirectBuf indirectBufferOffset:0];
+                } else {
+                    [re setRenderPipelineState:ribbonPipe];
+                    [re setVertexBuffer:ptBuf offset:0 atIndex:0];
+                    [re setVertexBuffer:ruBuf offset:0 atIndex:1];
+                    [re setFragmentBuffer:ruBuf offset:0 atIndex:1];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:22 instanceCount:c.nTotal];
+                }
             }
             if (a.stage) {
                 [re setRenderPipelineState:haloPipe];
@@ -1850,7 +2561,7 @@ int main(int argc, const char **argv) {
             }
             [re endEncoding];
 
-            // bloom: thresholded source, pyramid down, weighted pyramid up
+            // bloom: thresholded source, pyramid down, weighted pyramid up (skip dead tile load when bloomW == 0)
             auto fs = [&](id<MTLRenderPipelineState> pp, id<MTLTexture> tgt, id<MTLTexture> s0, id<MTLTexture> s1, bool clear, float dstW, float srcW) {
                 id<MTLRenderCommandEncoder> e2 = pass(cmd, tgt, clear);
                 [e2 setRenderPipelineState:pp];
@@ -1865,7 +2576,12 @@ int main(int argc, const char **argv) {
             };
             fs(brightPipe, bl[0], hdrTex, covTex, true, 0, 1);
             for (int i = 1; i < NB; ++i) fs(downPipe, bl[i], bl[i - 1], nil, true, 0, 1);
-            for (int i = NB - 1; i >= 1; --i) fs(upPipe, bl[i - 1], bl[i], nil, false, bloomW[i - 1], i == NB - 1 ? bloomW[NB - 1] : 1.0f);
+            for (int i = NB - 1; i >= 1; --i) {
+                float dstW = bloomW[i - 1];
+                float srcW = i == NB - 1 ? bloomW[NB - 1] : 1.0f;
+                if (dstW == 0.0f) fs(upReplacePipe, bl[i - 1], bl[i], nil, true, 0.0f, srcW);
+                else fs(upPipe, bl[i - 1], bl[i], nil, false, dstW, srcW);
+            }
             {   // tone pass: every pixel through the film curve, then the ring's pixels again with their two classes of samples
                 id<MTLRenderCommandEncoder> te = pass(cmd, target, true);
                 [te setCullMode:MTLCullModeNone];

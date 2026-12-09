@@ -5,7 +5,11 @@ engines/metal/denserender_metal
 engines/wgpu/target/
 tools/energy
 out/
+build/
+bin/denserender_wgpu
+bin/libdenserender_softspace.so
 *.mp4
 *.mov
 *.png
 *.bin.tmp
+*.tamper_test

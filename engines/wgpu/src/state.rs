@@ -17,7 +17,7 @@ pub const K: usize = 11;
 pub const NV: usize = 12;
 pub const RING_SEG: usize = 400;
 pub const RING_TRAILS: usize = RING_SEG / 10;
-pub const R_CORE: f64 = 1.60 / 1.4142135623730951;
+pub const R_CORE: f64 = 1.60 / std::f64::consts::SQRT_2;
 pub const CORE_TUBE: f64 = 0.0044;
 pub const SLEEVE_TUBE: f64 = 0.0155;
 
@@ -108,6 +108,19 @@ pub struct RenderU {
     pub ring: [f32; 4],
     pub ringp: [f32; 4],
     pub dof: [f32; 4],
+    pub tone_c: [f32; 4],  // precomputed (toeMatch, straightMatch, shoulderMatch, invMatchSpan)
+    pub opt_cfg: [f32; 4], // (black_skip_thr, n3a_lod_px, stage_flag, flags)
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct StageTimings {
+    pub materialize_ms: f64,
+    pub ground_ring_ms: f64,
+    pub lens_gather_ms: f64,
+    pub hdr_main_ms: f64,
+    pub bloom_ms: f64,
+    pub tone_nv12_ms: f64,
+    pub total_ms: f64,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -167,7 +180,8 @@ pub struct Camera {
 
 #[derive(Deserialize)]
 struct ConstsJson {
-    a17_norm_N: f64,
+    #[serde(rename = "a17_norm_N")]
+    a17_norm_n: f64,
     a17_j_max_flux: f64,
     a17_g1: f64,
     tint_k: f64,
@@ -225,7 +239,7 @@ pub fn load_consts(state_dir: &str) -> Consts {
         }
     }
     Consts {
-        norm_n: j.a17_norm_N,
+        norm_n: j.a17_norm_n,
         jmax: j.a17_j_max_flux,
         g1: j.a17_g1,
         tint_k: j.tint_k,
@@ -286,9 +300,9 @@ impl RingModes {
             wm[m] = 1.0 / ((h[m] as f64) * (h[m] as f64));
         }
         let mut cosjm = [[0.0f64; 7]; 12];
-        for j in 0..12 {
-            for m in 0..7 {
-                cosjm[j][m] = (2.0 * PI * (((j as i64 - 10) * (m as i64)) as f64) / 12.0).cos();
+        for (j, row) in cosjm.iter_mut().enumerate() {
+            for (m, cell) in row.iter_mut().enumerate() {
+                *cell = (2.0 * PI * (((j as i64 - 10) * (m as i64)) as f64) / 12.0).cos();
             }
         }
         let mut dcos = [[0.0f64; 7]; 12];
@@ -343,6 +357,7 @@ impl RingModes {
     }
 }
 
+#[derive(Clone)]
 pub struct Args {
     pub mode: String,
     pub state: String,
@@ -385,6 +400,22 @@ pub struct Args {
     pub resolve: f32,
     pub shutter_samples: f32,
     pub bloom_w: [f32; 9],
+    // Softspace + Softerspace acceleration levers (all independently toggleable for ablations)
+    pub hilbert: bool,
+    pub hilbert_stride: u32,
+    pub draw_order_hilbert: bool,
+    pub n3a_cull: bool,
+    pub cull_margin: f32,
+    pub n3a_lod_px: f32,
+    pub workgroup_bin: bool,
+    pub tile_size: u32,
+    pub mat_wg: u32,
+    pub nv12_wg: u32,
+    pub fuse_post: bool,
+    pub gpu_rings: bool,
+    pub black_skip: f32,
+    pub n2_xor_tiles: bool,
+    pub verify_pack: bool,
 }
 
 impl Default for Args {
@@ -431,6 +462,21 @@ impl Default for Args {
             resolve: 1.0,
             shutter_samples: 4.0,
             bloom_w: [0.0, 0.0, 0.3465, 0.069, 0.069, 0.1176, 0.0, 0.066, 0.127],
+            hilbert: true,
+            hilbert_stride: 32,
+            draw_order_hilbert: false,
+            n3a_cull: true,
+            cull_margin: 1.12,
+            n3a_lod_px: 0.0,
+            workgroup_bin: true,
+            tile_size: 16,
+            mat_wg: 64,
+            nv12_wg: 16,
+            fuse_post: true,
+            gpu_rings: true,
+            black_skip: 1e-5,
+            n2_xor_tiles: false,
+            verify_pack: true,
         }
     }
 }
@@ -438,11 +484,10 @@ impl Default for Args {
 pub fn parse_args() -> Args {
     let raw: Vec<String> = std::env::args().collect();
     if raw.len() < 2 {
-        eprintln!("usage: denserender_wgpu gates|points|frames|film [options]");
+        eprintln!("usage: denserender_wgpu gates|points|frames|film|lens|eval-server [options]");
         std::process::exit(2);
     }
-    let mut a = Args::default();
-    a.mode = raw[1].clone();
+    let mut a = Args { mode: raw[1].clone(), ..Args::default() };
     let mut i = 2;
     while i < raw.len() {
         let k = raw[i].as_str();
@@ -497,6 +542,33 @@ pub fn parse_args() -> Args {
             "--shutter-samples" => a.shutter_samples = next(&mut i).parse().unwrap(),
             "--kernel-cap" => a.kernel_cap = next(&mut i).parse().unwrap(),
             "--ground" => a.ground_gain = next(&mut i).parse().unwrap(),
+            "--hilbert" => a.hilbert = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--hilbert-stride" => a.hilbert_stride = next(&mut i).parse::<u32>().unwrap().clamp(1, 64),
+            "--draw-order" => a.draw_order_hilbert = next(&mut i) != "canonical",
+            "--n3a-cull" => a.n3a_cull = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--cull-margin" => a.cull_margin = next(&mut i).parse().unwrap(),
+            "--n3a-lod-px" => a.n3a_lod_px = next(&mut i).parse().unwrap(),
+            "--workgroup-bin" => a.workgroup_bin = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--tile-size" => a.tile_size = next(&mut i).parse::<u32>().unwrap(),
+            "--mat-wg" => a.mat_wg = next(&mut i).parse::<u32>().unwrap(),
+            "--nv12-wg" => a.nv12_wg = next(&mut i).parse::<u32>().unwrap(),
+            "--fuse-post" => a.fuse_post = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--gpu-rings" => a.gpu_rings = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--black-skip" => a.black_skip = next(&mut i).parse().unwrap(),
+            "--n2-xor-tiles" => a.n2_xor_tiles = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--verify-pack" => a.verify_pack = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--baseline-mode" => {
+                if next(&mut i).parse::<i32>().unwrap() != 0 {
+                    a.hilbert = false;
+                    a.draw_order_hilbert = false;
+                    a.n3a_cull = false;
+                    a.workgroup_bin = false;
+                    a.fuse_post = false;
+                    a.gpu_rings = false;
+                    a.black_skip = 0.0;
+                    a.n2_xor_tiles = false;
+                }
+            }
             "--bloom-w" => {
                 let v = next(&mut i);
                 for (bi, s) in v.split(',').take(9).enumerate() {
@@ -615,7 +687,7 @@ pub fn fill_frame(c: &Consts, rm: &RingModes, cam: &Camera, frame: usize, u_out:
     let tsec = frame as f64 / 30.0;
     let dt = ((tsec - 4.4 + 7.5).rem_euclid(15.0)) - 7.5;
     s[S_GLINT] = (1.0 + 0.25 * (-0.5 * (dt / 0.35) * (dt / 0.35)).exp()) as f32;
-    s[S_CAPPX] = if frame >= 857 && frame <= 1755 { 5.0 } else { 0.0 };
+    s[S_CAPPX] = if (857..=1755).contains(&frame) { 5.0 } else { 0.0 };
     s[S_TWINA] = c.twin_a as f32;
     s[S_TWINSC] = c.twin_c.sqrt() as f32;
     s[S_CAMX] = cam.pos[0] as f32;
@@ -832,6 +904,14 @@ pub fn build_render_u(c: &Consts, cams: &[Camera], f: usize, a: &Args) -> FrameR
     let layer_var: f64 = (a.lens_kernel as f64) * ((m_b * m_b - 1) as f64) / 12.0;
     let layer_sig: f32 = ((a.soft as f64) * (a.soft as f64) + layer_var).sqrt() as f32;
 
+    let slope_d = a.slope as f64;
+    let toe_scale: f64 = 1.0 - 0.55;
+    let bt: f64 = 0.18 / toe_scale - 1.0;
+    let toe_match = 0.18f64.log10() - 0.5 * ((1.0 + bt) / (1.0 - bt)).ln() * (toe_scale / slope_d);
+    let straight_match = (1.0 - 0.55) / slope_d - toe_match;
+    let shoulder_match = 0.26 / slope_d - straight_match;
+    let inv_match_span = 1.0 / (shoulder_match - toe_match);
+
     let ru = RenderU {
         cam_pos: [cam.pos[0] as f32, cam.pos[1] as f32, cam.pos[2] as f32, 0.0],
         right: [cam.right[0] as f32, cam.right[1] as f32, cam.right[2] as f32, (1.0 / thx) as f32],
@@ -850,6 +930,18 @@ pub fn build_render_u(c: &Consts, cams: &[Camera], f: usize, a: &Args) -> FrameR
             z_ground as f32,
             m_b as f32,
             (16.0 * (layer_var + layer_up - a.lens_round as f64)) as f32,
+        ],
+        tone_c: [
+            toe_match as f32,
+            straight_match as f32,
+            shoulder_match as f32,
+            inv_match_span as f32,
+        ],
+        opt_cfg: [
+            a.black_skip,
+            a.n3a_lod_px,
+            if a.stage { 1.0 } else { 0.0 },
+            if a.n3a_cull { 1.0 } else { 0.0 },
         ],
     };
     let mut ru_ring = ru;
@@ -910,9 +1002,9 @@ pub fn write_png_from_bgra(path: &str, bgra: &[u8], w: u32, h: u32) {
     let mut writer = enc.write_header().expect("png header");
     let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
     for i in 0..(w as usize * h as usize) {
-        rgb[i * 3 + 0] = bgra[i * 4 + 2];
+        rgb[i * 3] = bgra[i * 4 + 2];
         rgb[i * 3 + 1] = bgra[i * 4 + 1];
-        rgb[i * 3 + 2] = bgra[i * 4 + 0];
+        rgb[i * 3 + 2] = bgra[i * 4];
     }
     writer.write_image_data(&rgb).expect("png data");
 }

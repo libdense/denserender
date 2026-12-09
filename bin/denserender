@@ -94,7 +94,10 @@ def main() -> int:
     if cmd == "scene":
         return subprocess.call([sys.executable, str(SCENE_BUILDER), *rest])
 
-    if cmd in ("gates", "frames", "film", "points", "lens"):
+    if cmd == "swarm":
+        return subprocess.call([sys.executable, "-u", str(ROOT / "src" / "denserender_swarm.py"), *rest])
+
+    if cmd in ("gates", "frames", "film", "points", "lens", "eval-server"):
         eng = resolve_engine(backend)
         if "--state" not in rest:
             rest = ["--state", str(DEFAULT_SCENE), *rest]
