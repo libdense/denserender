@@ -1,4 +1,5 @@
 mod gpu;
+mod pga301;
 mod state;
 
 use bytemuck::{cast_slice, from_bytes};
